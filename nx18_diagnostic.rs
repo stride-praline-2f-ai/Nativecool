@@ -40,8 +40,8 @@ pub fn prepare(dir: &Path) -> Result<(), String> {
         let mut changed = shader.code.clone();
         let last = changed.last_mut().ok_or("shader has no code")?;
         *last ^= 1;
-        let new_key = skey(&KeyRules::default(), &shader.ctl, &changed)
-            .map_err(|error| error.to_string())?;
+        let new_key =
+            skey(&KeyRules::default(), &shader.ctl, &changed).map_err(|error| error.to_string())?;
         if new_key == key {
             return Err(format!("changed input did not change shader key {key}"));
         }
@@ -74,25 +74,28 @@ fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
 pub fn prepare_ampere(dir: &Path) -> Result<(), String> {
     let dir = &dir.join("ampere");
     fs::create_dir(dir).map_err(|error| error.to_string())?;
-    let shaders = bnsh_shaders(AMPERE, 0, "ampere-fragment.bnsh")
-        .map_err(|error| error.to_string())?;
+    let shaders =
+        bnsh_shaders(AMPERE, 0, "ampere-fragment.bnsh").map_err(|error| error.to_string())?;
     let [shader] = shaders.as_slice() else {
         return Err("Ampere fixture did not yield exactly one stage".into());
     };
-    let key = skey(&KeyRules::default(), &shader.ctl, &shader.code)
-        .map_err(|error| error.to_string())?;
+    let key =
+        skey(&KeyRules::default(), &shader.ctl, &shader.code).map_err(|error| error.to_string())?;
     if shader.st != St::Ps || key != AMPERE_KEY {
         return Err(format!("unexpected Ampere fragment fixture key {key}"));
     }
     let mut control = shader.ctl.clone();
     control[0x30..0x34].fill(0);
-    let normalized = skey(&KeyRules::default(), &control, &shader.code)
-        .map_err(|error| error.to_string())?;
+    let normalized =
+        skey(&KeyRules::default(), &control, &shader.code).map_err(|error| error.to_string())?;
     if normalized != key {
         return Err("Ampere key changed after normalizing the control length".into());
     }
     write(dir, "ampere-fragment.bnsh", AMPERE)?;
-    diagnostic::write_jobs(dir, &[(AMPERE_KEY, "ps", record(&key, &shader.ctl, &shader.code)?)])
+    diagnostic::write_jobs(
+        dir,
+        &[(AMPERE_KEY, "ps", record(&key, &shader.ctl, &shader.code)?)],
+    )
 }
 
 pub fn emit_ampere(dir: &Path) -> Result<(), String> {
@@ -111,7 +114,11 @@ pub fn pack(dir: &Path) -> Result<(), String> {
     let first = dir.join("b-d3bd483e954f.img");
     let second = dir.join("repeat.img");
     library::write_image(files.clone(), &first).map_err(|error| error.to_string())?;
+    write(dir, "repeat.img.part", b"interrupted diagnostic write")?;
     library::write_image(files, &second).map_err(|error| error.to_string())?;
+    if dir.join("repeat.img.part").exists() {
+        return Err("repeat packaging left a partial shader image".into());
+    }
     let bytes = fs::read(&first).map_err(|error| error.to_string())?;
     let repeated = fs::read(&second).map_err(|error| error.to_string())?;
     fs::remove_file(second).map_err(|error| error.to_string())?;

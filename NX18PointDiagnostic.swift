@@ -85,7 +85,7 @@ enum NX18PointDiagnostic {
                 "BLOCKED official Metal equivalence. This report includes the pinned SPIR-V and translator metadata reference. Final NX18 Metal needs the accepted Apple compiler and an official build of these same inputs.",
                 "BLOCKED stock compiler-cache reuse and invalidation. The stock cache uses compiler identity and recompiles samples before accepting a pack.",
                 "BLOCKED broader ABI and side libraries. Texture and buffer bindings, pulling, fragment variants, compute and Switch 2 task/mesh need suitable fixtures and reference outputs.",
-                "BLOCKED GPU-specific pipeline archive. The reported pipeline times are on-device Metal pipeline creation and draw measurements.",
+                "BLOCKED stock NX18 pipeline archive compatibility. The local Metal archive check exercises the Metal API with this fixture.",
                 "BLOCKED Hogwarts Legacy Switch 2. Requires a verified Switch 2 game build and profile.",
                 "Total test time \(start.duration(to: clock.now)).",
             ]
@@ -162,7 +162,11 @@ enum NX18PointDiagnostic {
                     try checkFunctions(vs, names: ["main0", "main0_z"], report: &report)
                     try checkFunctions(fs, names: ["main0"], report: &report)
                     for (name, expected) in [("main0", magenta), ("main0_z", black)] {
-                        try recordDraw(name, vertex: vs, fragment: fs, device: device, expected: expected, report: &report)
+                        let archive = dir.appendingPathComponent("point-\(name).metalarc")
+                        try recordDraw(
+                            name, vertex: vs, fragment: fs, device: device,
+                            expected: expected, archive: archive, report: &report
+                        )
                     }
                 } catch {
                     report.append("FAIL standalone Metal. \(error.localizedDescription)")
@@ -198,7 +202,7 @@ enum NX18PointDiagnostic {
     private static func runPackAndStock(at dir: URL, report: inout [String]) {
         do {
             try phase(4, at: dir)
-            report.append("PASS repeated shader image packaging produced identical bytes.")
+            report.append("PASS repeat shader packaging recovered from a stale partial image and produced identical bytes.")
             let framework = Bundle.main.bundleURL
                 .appendingPathComponent("Frameworks/NX18PointRuntime.framework/NX18PointRuntime")
             guard let handle = dlopen(framework.path, RTLD_NOW | RTLD_LOCAL) else {
@@ -282,7 +286,7 @@ enum NX18PointDiagnostic {
 
     private static func recordDraw(
         _ entry: String, vertex: MTLLibrary, fragment: MTLLibrary, device: MTLDevice,
-        expected: [UInt8], report: inout [String]
+        expected: [UInt8], archive: URL? = nil, report: inout [String]
     ) throws {
         guard let vs = vertex.makeFunction(name: entry), let fs = fragment.makeFunction(name: "main0") else {
             throw Failure("Missing Metal entry point for \(entry)")
@@ -294,8 +298,17 @@ enum NX18PointDiagnostic {
         pipeline.inputPrimitiveTopology = .point
         let clock = ContinuousClock()
         let psoStart = clock.now
-        let state = try device.makeRenderPipelineState(descriptor: pipeline)
+        var reflection: MTLAutoreleasedRenderPipelineReflection?
+        let state = try device.makeRenderPipelineState(descriptor: pipeline, options: .bindingInfo, reflection: &reflection)
         report.append("\(entry) pipeline creation \(psoStart.duration(to: clock.now)).")
+        if let reflection {
+            let vsBindings = reflection.vertexBindings.filter(\.isUsed).map(\.name)
+            let fsBindings = reflection.fragmentBindings.filter(\.isUsed).map(\.name)
+            let empty = vsBindings.isEmpty && fsBindings.isEmpty
+            report.append("\(empty ? "PASS" : "FAIL") \(entry) expected no active resource bindings. Vertex \(vsBindings). Fragment \(fsBindings).")
+        } else {
+            report.append("BLOCKED \(entry) binding check. The driver did not return pipeline reflection.")
+        }
         guard let queue = device.makeCommandQueue() else { throw Failure("Could not create the Metal command queue") }
         for run in ["first draw", "repeat draw"] {
             let start = clock.now
@@ -303,6 +316,45 @@ enum NX18PointDiagnostic {
             let ok = pixel == expected
             report.append("\(ok ? "PASS" : "FAIL") \(entry) \(run) RGBA \(pixel), expected \(expected). \(start.duration(to: clock.now)).")
         }
+        if let archive {
+            do {
+                try recordArchive(pipeline, entry: entry, device: device, queue: queue, expected: expected, at: archive, report: &report)
+            } catch {
+                report.append("FAIL \(entry) Metal pipeline archive. \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private static func recordArchive(
+        _ pipeline: MTLRenderPipelineDescriptor, entry: String, device: MTLDevice,
+        queue: MTLCommandQueue, expected: [UInt8], at file: URL, report: inout [String]
+    ) throws {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let archive = try device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor())
+        try archive.addRenderPipelineFunctions(descriptor: pipeline)
+        try archive.serialize(to: file)
+        let data = try Data(contentsOf: file)
+        report.append("\(entry) serialized a \(data.count)-byte Metal pipeline archive in \(start.duration(to: clock.now)).")
+
+        let loadStart = clock.now
+        let descriptor = MTLBinaryArchiveDescriptor()
+        descriptor.url = file
+        let reopened = try device.makeBinaryArchive(descriptor: descriptor)
+        pipeline.binaryArchives = [reopened]
+        defer { pipeline.binaryArchives = [] }
+        let cached = try device.makeRenderPipelineState(descriptor: pipeline, options: .failOnBinaryArchiveMiss, reflection: nil)
+        let ready = clock.now
+        let pixel = try draw(pipeline: cached, device: device, queue: queue)
+        let ok = pixel == expected
+        report.append("\(ok ? "PASS" : "FAIL") \(entry) archive hit without compilation fallback. Readback \(pixel), expected \(expected). Load \(loadStart.duration(to: ready)). Draw \(ready.duration(to: clock.now)).")
+
+        let truncated = file.appendingPathExtension("truncated")
+        try data.prefix(16).write(to: truncated, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: truncated) }
+        descriptor.url = truncated
+        let refused = (try? device.makeBinaryArchive(descriptor: descriptor)) == nil
+        report.append("\(refused ? "PASS" : "FAIL") \(entry) truncated Metal pipeline archive check.")
     }
 
     private static func draw(

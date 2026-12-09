@@ -26,7 +26,7 @@ struct NX18PointDiagnosticCard: View {
                 } label: {
                     HStack {
                         if running { ProgressView() }
-                        Text(verbatim: "Run NX18 Test Suite")
+                        Text(verbatim: "Build and Test Stock NX18 Pack")
                     }
                 }
                 .disabled(running || chain.running)
@@ -61,7 +61,7 @@ enum NX18PointDiagnostic {
         let clock = ContinuousClock()
         let start = clock.now
         var report = [
-            "NX18 iPad test suite",
+            "NX18 stock pack test on iPad",
             ProcessInfo.processInfo.operatingSystemVersionString,
             "NX18 672d855e36cf182402a01ad20d00730eec1712a0. Chain d3bd483e954f.",
         ]
@@ -91,13 +91,13 @@ enum NX18PointDiagnostic {
             ]
             try report.joined(separator: "\n").write(to: staging.appendingPathComponent("report.txt"), atomically: true, encoding: .utf8)
             try files.moveItem(at: staging, to: completed)
-            return report.joined(separator: "\n") + "\nFiles › On My iPad › iBuilderNX Tests › NX18 Point Diagnostic › \(id)"
+            return report.joined(separator: "\n") + "\nFiles › On My iPad › iBuilderNX Pack Test › NX18 Point Diagnostic › \(id)"
         } catch {
             report.append("Failed: \(error.localizedDescription)")
             let result = report.joined(separator: "\n")
             do {
                 try result.write(to: failed, atomically: true, encoding: .utf8)
-                return result + "\nFiles › On My iPad › iBuilderNX Tests › NX18 Point Diagnostic › \(failed.lastPathComponent)"
+                return result + "\nFiles › On My iPad › iBuilderNX Pack Test › NX18 Point Diagnostic › \(failed.lastPathComponent)"
             } catch {
                 return result + "\nCould not save report: \(error.localizedDescription)"
             }
@@ -200,9 +200,23 @@ enum NX18PointDiagnostic {
     }
 
     private static func runPackAndStock(at dir: URL, report: inout [String]) {
+        let image = dir.appendingPathComponent("b-d3bd483e954f.img")
+        var verified = false
+        defer {
+            if !verified { try? FileManager.default.removeItem(at: image) }
+        }
         do {
-            try phase(4, at: dir)
-            report.append("PASS repeat shader packaging recovered from a stale partial image and produced identical bytes.")
+            guard let xlate = ShaderBridge.shared.toolPointer else {
+                throw Failure("Shader bridge unavailable for stock pack generation")
+            }
+            let clock = ContinuousClock()
+            let start = clock.now
+            let build = dir.path.withCString { ibuilder_nx18_build_stock_pack($0, xlate, gameapp_spirv_cross) }
+            try requireSuccess(build, operation: "Build stock NX18 pack")
+            let bytes = try Data(contentsOf: image)
+            report.append("PASS freshly emitted NX18 runtime pack. \(bytes.count) bytes. \(start.duration(to: clock.now)).")
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            report.append("Runtime pack SHA-256 \(digest).")
             let framework = Bundle.main.bundleURL
                 .appendingPathComponent("Frameworks/NX18PointRuntime.framework/NX18PointRuntime")
             guard let handle = dlopen(framework.path, RTLD_NOW | RTLD_LOCAL) else {
@@ -218,9 +232,10 @@ enum NX18PointDiagnostic {
                 report.append("BLOCKED repeated stock runtime test in the same process. Reopen the app to reset NX18's shader maps.")
                 return
             }
-            guard rc == 0 else { throw Failure("Could not save the stock NX18 result (\(rc))") }
+            guard rc == 0 || rc == 2 else { throw Failure("Could not save the stock NX18 result (\(rc))") }
             let results = try String(contentsOf: dir.appendingPathComponent("NX18-loader-report.txt"), encoding: .utf8)
             report.append(results)
+            verified = rc == 0
         } catch {
             report.append("FAIL stock pack or runtime check. \(error.localizedDescription)")
         }
@@ -268,6 +283,10 @@ enum NX18PointDiagnostic {
 
     private static func phase(_ number: Int32, at directory: URL) throws {
         let rc = directory.path.withCString { ibuilder_nx18_point_diagnostic($0, number) }
+        try requireSuccess(rc, operation: "Diagnostic phase \(number)")
+    }
+
+    private static func requireSuccess(_ rc: Int32, operation: String) throws {
         guard rc == 0 else {
             var message = [CChar](repeating: 0, count: 1024)
             let details = message.withUnsafeMutableBufferPointer { buffer in
@@ -275,7 +294,7 @@ enum NX18PointDiagnostic {
                 _ = ibuilder_last_error(base, Int32(buffer.count))
                 return String(cString: base)
             }
-            throw Failure(details.isEmpty ? "Diagnostic phase \(number) failed (\(rc))" : details)
+            throw Failure(details.isEmpty ? "\(operation) failed (\(rc))" : details)
         }
     }
 

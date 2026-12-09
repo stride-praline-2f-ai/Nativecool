@@ -57,10 +57,6 @@ static void line(NSString *format, ...) {
     fflush(stderr);
 }
 
-static NSString *shader_path(NSString *key, NSString *suffix) {
-    return [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:suffix]];
-}
-
 static bool verify_key(const prog_t *p, unsigned i, NSString *expected) {
     uint8_t digest[8];
     if (!prog_key(p, i, digest)) return false;
@@ -70,50 +66,50 @@ static bool verify_key(const prog_t *p, unsigned i, NSString *expected) {
     return [expected isEqualToString:@(hex)];
 }
 
-static void check_stock_resolution(NSString *bundle) {
+static bool read_fixture(NSString *bundle, prog_t *program, NSMutableArray<NSData *> *buffers) {
     const NSArray<NSString *> *keys = @[vertexKey, fragmentKey];
-    __attribute__((objc_precise_lifetime)) NSMutableArray<NSData *> *buffers = [NSMutableArray array];
-    static prog_t program;
-    program = (prog_t){.magic=MAGIC('P','R','O','G'),.nstage=2,.serial=nvn_new_serial()};
+    *program = (prog_t){.magic=MAGIC('P','R','O','G'),.nstage=2,.serial=nvn_new_serial()};
     for (unsigned i = 0; i < keys.count; ++i) {
         NSString *stem = [bundle stringByAppendingPathComponent:keys[i]];
         NSData *code = [NSData dataWithContentsOfFile:[stem stringByAppendingString:@".code"]];
         NSData *control = [NSData dataWithContentsOfFile:[stem stringByAppendingString:@".ctl"]];
         if (code.length == 0 || control.length != 0x880) {
             line(@"BLOCKED stock program lookup. Fixture input missing for %@.", keys[i]);
-            return;
+            return false;
         }
         [buffers addObjectsFromArray:@[code, control]];
-        program.sd[i] = (NVNshaderData){.data=(uintptr_t)code.bytes,.control=control.bytes};
+        program->sd[i] = (NVNshaderData){.data=(uintptr_t)code.bytes,.control=control.bytes};
     }
-    if (!verify_key(&program, 0, vertexKey) || !verify_key(&program, 1, fragmentKey)) {
+    if (!verify_key(program, 0, vertexKey) || !verify_key(program, 1, fragmentKey)) {
         line(@"FAIL stock program lookup. Fixture key differs.");
-        return;
+        return false;
     }
-    NvProg *resolved = prog_get(&program);
-    line(@"Stock program resolution. Vertex %@. Fragment %@.",
-         resolved && resolved->sh[0] ? @"accepted" : @"rejected",
-         resolved && resolved->sh[1] ? @"accepted" : @"rejected");
+    return true;
 }
 
-static bool replay_point(id<MTLLibrary> vs, id<MTLLibrary> fs, bool zero) {
+static bool replay_point(prog_t *program, bool zero) {
     NSString *vertexName = zero ? @"main0_z" : @"main0";
-    id<MTLFunction> vf = fn4_note([vs newFunctionWithName:vertexName], vs, vertexName, nil);
-    id<MTLFunction> ff = fn4_note([fs newFunctionWithName:@"main0"], fs, @"main0", nil);
-    if (!vf || !ff) { line(@"FAIL replay. Missing entry point %@ or fragment main0.", vertexName); return false; }
     state_reset();
     memset(&R, 0, sizeof R);
     mtl_set_depth_zero(zero);
     mtl_set_frame(zero ? 2 : 1);
-    static prog_t programs[2];
-    prog_t *program = &programs[zero];
-    *program = (prog_t){.magic=MAGIC('P','R','O','G'),.serial=nvn_new_serial()};
-    NvProg *p = [NvProg new];
-    NvShader *v = [NvShader new], *f = [NvShader new];
-    v->fn = vf; v->stage = 0; v->ventry = vertexName;
-    f->fn = ff; f->stage = 1; f->rf.color_known = 1; f->rf.color_mask = 1;
-    p->sh[0] = v; p->sh[1] = f; p->stages = 3;
-    serial_put(program->serial, p);
+    NvProg *resolved = prog_get(program);
+    NvShader *vs = resolved ? resolved->sh[0] : nil;
+    NvShader *fs = resolved ? resolved->sh[1] : nil;
+    if (!vs || !fs || ![vs->ventry isEqualToString:vertexName] || !fs->fn) {
+        line(@"FAIL stock resolution %@. Vertex %@. Fragment %@.", vertexName,
+            vs ? vs->ventry : @"missing", fs ? fs->fn.name : @"missing");
+        return false;
+    }
+    line(@"PASS stock resolution %@. Fragment %@.", vertexName, fs->fn.name);
+    bool geometry = vs->geo_fn != nil;
+    bool alpha = at_fn(fs, fs->fn) != nil;
+    bool typed = typed_fn(fs, 1, 0, 0, 1) != nil;
+    bool logic = typed_fn(fs, 1, 0, 1, 1) != nil;
+    line(@"%@ stock geometry capture entry.", geometry ? @"PASS" : @"FAIL");
+    line(@"%@ stock alpha-test side entry.", alpha ? @"PASS" : @"FAIL");
+    line(@"%@ stock typed-output side entry.", typed ? @"PASS" : @"FAIL");
+    line(@"%@ stock typed logic-op specialization.", logic ? @"PASS" : @"FAIL");
 
     static tex_t targets[2];
     tex_t *image = &targets[zero];
@@ -152,11 +148,11 @@ static bool replay_point(id<MTLLibrary> vs, id<MTLLibrary> fs, bool zero) {
     const uint8_t *p8 = pixels.contents;
     const uint8_t expected[4] = {zero ? 0 : 255, 0, zero ? 0 : 255, 255};
     bool ok = memcmp(p8, expected, sizeof expected) == 0;
-    line(@"%@ replay %@ RGBA [%u, %u, %u, %u]", ok ? @"PASS" : @"FAIL", vertexName, p8[0], p8[1], p8[2], p8[3]);
-    return ok;
+    line(@"%@ stock draw %@ RGBA [%u, %u, %u, %u]", ok ? @"PASS" : @"FAIL", vertexName, p8[0], p8[1], p8[2], p8[3]);
+    return ok && geometry && alpha && typed && logic;
 }
 
-static void run_runtime_test(NSString *bundle) {
+static bool run_runtime_test(NSString *bundle) {
     NSString *map = [bundle stringByAppendingPathComponent:@"shader_map.tsv"];
     setenv("DM_NVN_SHMAP", map.fileSystemRepresentation, 1);
     setenv("DM_MSL_DIR", bundle.fileSystemRepresentation, 1);
@@ -171,35 +167,13 @@ static void run_runtime_test(NSString *bundle) {
     line(@"NX18 stock runtime probe. Expected chain %s.", DMSH_CHAIN);
     mtl_init();
     line(@"GPU %@.", g_dev.name);
-    check_stock_resolution(bundle);
-
-    for (NSString *key in @[vertexKey, fragmentKey]) {
-        for (NSString *suffix in @[@".metallib", @".res.json"]) {
-            NSData *packed = msl_data(shader_path(key, suffix));
-            NSData *loose = [NSData dataWithContentsOfFile:[bundle stringByAppendingPathComponent:[key stringByAppendingString:suffix]]];
-            if (loose) line(@"%@ pack byte comparison %@%@.", [packed isEqualToData:loose] ? @"PASS" : @"FAIL", key, suffix);
-        }
-    }
-    NSString *truncated = [bundle stringByAppendingPathComponent:@"truncated.img"];
-    if ([NSFileManager.defaultManager fileExistsAtPath:truncated]) {
-        romfs_img *bad = romfs_image_open(truncated.fileSystemRepresentation);
-        line(@"%@ truncated shader image check.", bad ? @"FAIL" : @"PASS");
-        if (bad) romfs_image_close(bad);
-    }
-    line(@"Exact exported libraries loaded through NX18's packed-image reader. The following replay uses explicit test bindings.");
-    NSError *ve = nil, *fe = nil;
-    id<MTLLibrary> vertex = lib_from_file(shader_path(vertexKey, @".metallib"), &ve);
-    id<MTLLibrary> fragment = lib_from_file(shader_path(fragmentKey, @".metallib"), &fe);
-    line(@"Packed iBuilder vertex library %@. %@", vertex ? @"loaded" : @"failed", ve.localizedDescription ?: @"");
-    line(@"Packed iBuilder fragment library %@. %@", fragment ? @"loaded" : @"failed", fe.localizedDescription ?: @"");
-    if (!vertex || !fragment) return;
-    bool vsStock = shader_load(vertexKey, 0, 0) != nil;
-    bool fsStock = shader_load(fragmentKey, 1, 0) != nil;
-    line(@"Stock shader loader with unchanged library names. Vertex %@. Fragment %@.",
-         vsStock ? @"accepted" : @"rejected", fsStock ? @"accepted" : @"rejected");
-    bool gl = replay_point(vertex, fragment, false);
-    bool zero = replay_point(vertex, fragment, true);
-    line(@"Explicit-binding NVN replay %@.", gl && zero ? @"passed" : @"failed");
+    __attribute__((objc_precise_lifetime)) NSMutableArray<NSData *> *buffers = [NSMutableArray array];
+    static prog_t program;
+    if (!read_fixture(bundle, &program, buffers)) return false;
+    bool gl = replay_point(&program, false);
+    bool zero = replay_point(&program, true);
+    line(@"%@ stock NX18 shader-pack replay.", gl && zero ? @"PASS" : @"FAIL");
+    return gl && zero;
 }
 
 #ifdef NX18_PROBE_FRAMEWORK
@@ -225,8 +199,9 @@ int nx18_run_point_runtime(const char *directory) {
                 saved[i] = value ? strdup(value) : NULL;
             }
             probeLines = [NSMutableArray array];
+            bool passed = false;
             @try {
-                run_runtime_test(root);
+                passed = run_runtime_test(root);
             } @catch (NSException *ex) {
                 line(@"FAIL NX18 runtime probe raised %@. %@", ex.name, ex.reason);
             } @finally {
@@ -239,7 +214,8 @@ int nx18_run_point_runtime(const char *directory) {
             NSString *path = [root stringByAppendingPathComponent:@"NX18-loader-report.txt"];
             NSString *report = [probeLines componentsJoinedByString:@"\n"];
             probeLines = nil;
-            return [report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil] ? 0 : -2;
+            if (![report writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) return -2;
+            return passed ? 0 : 2;
         }
     }
 }

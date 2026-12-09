@@ -1,8 +1,5 @@
 //! Game-free BNSH → split record → shipped bridge → iOS AIR diagnostic.
-use ibuilder_shaderbuild::{
-    AIR_COMPILER_FP, SHADER_CHAIN, diagnostic,
-    library::{self, Source},
-};
+use ibuilder_shaderbuild::{AIR_COMPILER_FP, SHADER_CHAIN, diagnostic};
 use ibuilder_shadersplit::{
     ctl::{KeyRules, St, record, skey},
     nvn::bnsh_shaders,
@@ -102,30 +99,28 @@ pub fn emit_ampere(dir: &Path) -> Result<(), String> {
     diagnostic::emit_ios(&dir.join("ampere"), AMPERE_KEY, false)
 }
 
-pub fn pack(dir: &Path) -> Result<(), String> {
-    let mut files = Vec::new();
-    for (_, key) in PAIR {
-        for suffix in [".metallib", ".res.json"] {
-            let name = format!("{key}{suffix}");
-            let data = fs::read(dir.join(&name)).map_err(|error| error.to_string())?;
-            files.push((name, Source::Bytes(data)));
-        }
-    }
-    let first = dir.join("b-d3bd483e954f.img");
-    let second = dir.join("repeat.img");
-    library::write_image(files.clone(), &first).map_err(|error| error.to_string())?;
-    write(dir, "repeat.img.part", b"interrupted diagnostic write")?;
-    library::write_image(files, &second).map_err(|error| error.to_string())?;
-    if dir.join("repeat.img.part").exists() {
-        return Err("repeat packaging left a partial shader image".into());
-    }
-    let bytes = fs::read(&first).map_err(|error| error.to_string())?;
-    let repeated = fs::read(&second).map_err(|error| error.to_string())?;
-    fs::remove_file(second).map_err(|error| error.to_string())?;
-    if bytes != repeated {
-        return Err("repeat packaging changed the shader image".into());
-    }
-    write(dir, "truncated.img", &bytes[..bytes.len() - 1])
+pub fn build_stock_pack(
+    dir: &Path,
+    xlate: ibuilder_pipeline::adapters::ToolFn,
+    spirv_cross: ibuilder_pipeline::adapters::ToolFn,
+) -> Result<(), String> {
+    use ibuilder_shaderbuild::tools::{FnTools, ToolRun};
+    use std::sync::Arc;
+    let wrap = |name: &'static str, call: ibuilder_pipeline::adapters::ToolFn| {
+        Arc::new(move |argv: &[String]| {
+            let argv = std::iter::once(name.to_string())
+                .chain(argv.iter().cloned())
+                .collect::<Vec<_>>();
+            let result = call(&argv);
+            ToolRun {
+                rc: result.rc,
+                stdout: result.stdout,
+                stderr: result.stderr,
+            }
+        }) as ibuilder_shaderbuild::tools::ToolFnS
+    };
+    let tools = FnTools::new(wrap("dmsh_xlate", xlate), wrap("spirv-cross", spirv_cross));
+    ibuilder_shaderbuild::nx18_pack::build_point_pack(dir, &tools)
 }
 
 pub fn emit(dir: &Path) -> Result<(), String> {

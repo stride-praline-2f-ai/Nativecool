@@ -1,15 +1,15 @@
-name: Build the combined NX18 test suite for iPad
+name: Build the stock NX18 shader pack diagnostic for iPad
 
 on:
   push:
     branches:
-      - nx18-ipad-test-suite
+      - nx18-ipad-stock-pack
 
 permissions:
   contents: read
 
 concurrency:
-  group: nx18-ipad-test-suite-${{ github.ref }}
+  group: nx18-ipad-stock-pack-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -94,6 +94,26 @@ jobs:
           bash runtime/build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$frameworks" framework 2>&1 | tee "$RUNNER_TEMP/nx18-framework.log"
           test -f "$frameworks/NX18PointRuntime.framework/NX18PointRuntime"
           test ! -e "$frameworks/NX18PointRuntime.framework/NX18PointRuntime.dSYM"
+      - name: Exercise pack generation and the pinned pack reader before packaging
+        run: |
+          set -euo pipefail
+          nx18="$GITHUB_WORKSPACE/pinned-nx18"
+          tools="$nx18/dm/gfx/tools"
+          first="$RUNNER_TEMP/stock-pack-first"
+          second="$RUNNER_TEMP/stock-pack-second"
+          for work in "$first" "$second"; do
+            python3 point_fixture.py --nx18 "$nx18" --output "$work"
+            python3 test_stock_pack.py stage "$work" reference
+            (cd ibuilder && cargo run --locked -p ibuilder-shaderbuild --features host-tools --example check_stock_pack -- "$work" "$tools/dmsh_xlate_bin/dmsh_xlate" "$tools/spirv_cross_bin/spirv-cross")
+            python3 test_stock_pack.py verify "$work" "$nx18"
+          done
+          cmp "$first/b-d3bd483e954f.img" "$second/b-d3bd483e954f.img"
+          invalid="$RUNNER_TEMP/stock-pack-invalid"
+          python3 point_fixture.py --nx18 "$nx18" --output "$invalid"
+          python3 test_stock_pack.py stage "$invalid" reference
+          printf invalid >> "$invalid/acb631ada375d9d3.bin"
+          if (cd ibuilder && cargo run --locked -p ibuilder-shaderbuild --features host-tools --example check_stock_pack -- "$invalid" "$tools/dmsh_xlate_bin/dmsh_xlate" "$tools/spirv_cross_bin/spirv-cross"); then exit 1; fi
+          test ! -e "$invalid/b-d3bd483e954f.img"
       - name: Build and package the iPad IPA
         working-directory: ibuilder
         run: scripts/package-ipa.sh device
@@ -116,12 +136,12 @@ jobs:
           if grep -F NX18PointRuntime "$app_dir/app-dylibs"; then exit 1; fi
           (cd "$app/NX18Reference" && shasum -a 256 -c SHA256SUMS)
           mkdir "$RUNNER_TEMP/nx18-output"
-          cp "$ipa" "$RUNNER_TEMP/nx18-output/iBuilderNX-NX18-Test-Suite.ipa"
+          cp "$ipa" "$RUNNER_TEMP/nx18-output/iBuilderNX-NX18-Stock-Pack-Test.ipa"
           cd "$RUNNER_TEMP/nx18-output"
-          shasum -a 256 iBuilderNX-NX18-Test-Suite.ipa > iBuilderNX-NX18-Test-Suite.ipa.sha256
+          shasum -a 256 iBuilderNX-NX18-Stock-Pack-Test.ipa > iBuilderNX-NX18-Stock-Pack-Test.ipa.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: iBuilderNX-NX18-Test-Suite
+          name: iBuilderNX-NX18-Stock-Pack-Test
           path: ${{ runner.temp }}/nx18-output/
           if-no-files-found: error
           retention-days: 7

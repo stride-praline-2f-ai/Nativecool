@@ -1,0 +1,32 @@
+name: Build NX18 iPad point runtime probe
+
+on:
+  push:
+    branches:
+      - nx18-stock-runtime-probe
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: kencalx/NX18
+          ref: 672d855e36cf182402a01ad20d00730eec1712a0
+          path: pinned-nx18
+          persist-credentials: false
+      - name: Build the ARM64 iPad test shell
+        run: bash build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$RUNNER_TEMP/nx18-output"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: NX18-point-runtime-template
+          path: ${{ runner.temp }}/nx18-output/
+          if-no-files-found: error
+          retention-days: 7

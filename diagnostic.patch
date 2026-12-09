@@ -1,0 +1,332 @@
+diff --git a/crates/ibuilder-cli/src/lib.rs b/crates/ibuilder-cli/src/lib.rs
+--- a/crates/ibuilder-cli/src/lib.rs
++++ b/crates/ibuilder-cli/src/lib.rs
+@@ -9,6 +9,8 @@
+ pub mod adapters;
+ pub mod air_census;
+ pub mod meter;
++#[cfg(all(feature = "shaders", feature = "shadersplit"))]
++pub mod nx18_diagnostic;
+ #[cfg(target_os = "macos")]
+ pub mod oodle_mac;
+ 
+diff --git a/crates/ibuilder-cli/src/nx18_diagnostic.rs b/crates/ibuilder-cli/src/nx18_diagnostic.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ibuilder-cli/src/nx18_diagnostic.rs
+@@ -0,0 +1,50 @@
++//! Game-free BNSH → split record → shipped bridge → iOS AIR diagnostic.
++use ibuilder_shaderbuild::{AIR_COMPILER_FP, SHADER_CHAIN, diagnostic};
++use ibuilder_shadersplit::{
++    ctl::{KeyRules, St, record, skey},
++    nvn::bnsh_shaders,
++};
++use std::{fs, path::Path};
++
++const FIXTURE: &[u8] = include_bytes!("maxwell-point.bnsh");
++const PAIR: [(St, &str); 2] = [(St::Vs, "acb631ada375d9d3"), (St::Ps, "34599b523de8a9e0")];
++
++pub fn prepare(dir: &Path) -> Result<(), String> {
++    let shaders =
++        bnsh_shaders(FIXTURE, 0, "maxwell-point.bnsh").map_err(|error| error.to_string())?;
++    if shaders.len() != PAIR.len() {
++        return Err(format!(
++            "expected two fixture stages, found {}",
++            shaders.len()
++        ));
++    }
++    let mut records = Vec::with_capacity(PAIR.len());
++    for (shader, (stage, expected)) in shaders.into_iter().zip(PAIR) {
++        let key = skey(&KeyRules::default(), &shader.ctl, &shader.code)
++            .map_err(|error| error.to_string())?;
++        if shader.st != stage || key != expected {
++            return Err(format!(
++                "fixture key mismatch for {}: {key} (expected {expected})",
++                stage.name()
++            ));
++        }
++        records.push((
++            expected,
++            stage.short(),
++            record(&key, &shader.ctl, &shader.code)?,
++        ));
++    }
++    fs::write(dir.join("maxwell-point.bnsh"), FIXTURE).map_err(|error| error.to_string())?;
++    fs::write(
++        dir.join("provenance.txt"),
++        format!("NX18 comparison target d3bd483e954f\nBridge engine chain {SHADER_CHAIN}\nAIR compiler {AIR_COMPILER_FP}\nTarget iphoneos 18.0\n"),
++    ).map_err(|error| error.to_string())?;
++    diagnostic::write_jobs(dir, &records)
++}
++
++pub fn emit(dir: &Path) -> Result<(), String> {
++    for (stage, key) in PAIR {
++        diagnostic::emit_ios(dir, key, stage == St::Vs)?;
++    }
++    Ok(())
++}
+diff --git a/crates/ibuilder-ffi/include/ibuilder.h b/crates/ibuilder-ffi/include/ibuilder.h
+--- a/crates/ibuilder-ffi/include/ibuilder.h
++++ b/crates/ibuilder-ffi/include/ibuilder.h
+@@ -139,6 +139,8 @@
+ const char *ibuilder_version(void);           /* crate version, static string */
+ /* Copy the last error of this thread (a caught panic, a bad argument) into buf; returns the length needed.  "" when there is none. */
+ int ibuilder_last_error(char *buf, int cap);
++/* Isolated game-free test. Pass an existing, private staging directory. phase 0 prepares the bridge jobs; phase 1 emits iOS AIR after the bridge has written SPIR-V there. */
++int ibuilder_nx18_point_diagnostic(const char *dir, int phase);
+ 
+ /* Create a handle.  NULL on error with *err set (IBUILDER_E_BAD_ARG: a NULL option, a struct_size smaller than the struct up to and including sign_adhoc (the fields before the appended ones), or the mock
+  * flag in a build without it).  Only struct_size bytes of *opts are read.  Installs the fatal-signal
+diff --git a/crates/ibuilder-ffi/src/lib.rs b/crates/ibuilder-ffi/src/lib.rs
+--- a/crates/ibuilder-ffi/src/lib.rs
++++ b/crates/ibuilder-ffi/src/lib.rs
+@@ -252,6 +252,37 @@
+             default
+         }
+     }
++}
++
++/// # Safety
++/// `dir` is a valid NUL-terminated path for this call.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ibuilder_nx18_point_diagnostic(dir: *const c_char, phase: c_int) -> c_int {
++    guard(E_PANIC, || {
++        set_error("");
++        let Some(dir) = (unsafe { cstr(dir) }) else {
++            set_error("missing NX18 diagnostic staging directory");
++            return E_BAD_ARG;
++        };
++        #[cfg(feature = "real-stages")]
++        let outcome = match phase {
++            0 => ibuilder_cli::nx18_diagnostic::prepare(std::path::Path::new(&dir)),
++            1 => ibuilder_cli::nx18_diagnostic::emit(std::path::Path::new(&dir)),
++            _ => Err("unknown NX18 diagnostic phase".to_string()),
++        };
++        #[cfg(not(feature = "real-stages"))]
++        let outcome: Result<(), String> = {
++            let _ = (dir, phase);
++            Err("NX18 diagnostic requires the real build stages".to_string())
++        };
++        match outcome {
++            Ok(()) => 0,
++            Err(error) => {
++                set_error(error);
++                E_IO
++            }
++        }
++    })
+ }
+ 
+ /// # Safety
+diff --git a/crates/ibuilder-shaderbuild/src/diagnostic.rs b/crates/ibuilder-shaderbuild/src/diagnostic.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ibuilder-shaderbuild/src/diagnostic.rs
+@@ -0,0 +1,38 @@
++//! Job preparation and iOS AIR emission for the isolated point diagnostic.
++use crate::jobs::{XlateOpts, job_for};
++use ibuilder_air::{TranslateOptions, translate_spirv};
++use serde_json::Value;
++use std::{fs, path::Path};
++
++pub fn write_jobs(dir: &Path, records: &[(&str, &str, Vec<u8>)]) -> Result<(), String> {
++    let opts = XlateOpts {
++        debug: true,
++        reduced: true,
++    };
++    let mut jobs = Vec::with_capacity(records.len());
++    for (key, stage, record) in records {
++        let code = dir.join(format!("{key}.bin"));
++        let job = job_for(key, stage, record, &code.to_string_lossy(), None, &opts)
++            .map_err(|error| error.to_string())?;
++        if !job.notes.is_empty() {
++            return Err(job.notes.join("\n"));
++        }
++        fs::write(&code, job.code).map_err(|error| error.to_string())?;
++        jobs.push(Value::Object(job.job));
++    }
++    fs::write(dir.join("jobs.json"), Value::Array(jobs).to_string())
++        .map_err(|error| error.to_string())
++}
++
++pub fn emit_ios(dir: &Path, key: &str, vertex: bool) -> Result<(), String> {
++    let spirv = fs::read(dir.join(format!("{key}.spv"))).map_err(|error| error.to_string())?;
++    let opts = TranslateOptions {
++        emit_vs_depth_variants: vertex,
++        ..Default::default()
++    };
++    let library = translate_spirv(&spirv, &opts).map_err(|error| format!("{key}: {error}"))?;
++    if !library.starts_with(b"MTLB") {
++        return Err(format!("{key}: AIR emitter did not return a Metal library"));
++    }
++    fs::write(dir.join(format!("{key}.metallib")), library).map_err(|error| error.to_string())
++}
+diff --git a/crates/ibuilder-shaderbuild/src/lib.rs b/crates/ibuilder-shaderbuild/src/lib.rs
+--- a/crates/ibuilder-shaderbuild/src/lib.rs
++++ b/crates/ibuilder-shaderbuild/src/lib.rs
+@@ -14,6 +14,7 @@
+ 
+ pub mod build;
+ pub mod cache;
++pub mod diagnostic;
+ pub mod finish;
+ pub mod game;
+ pub mod jobs;
+diff --git a/ios-app/HyperCore/Build/BuildToolsView.swift b/ios-app/HyperCore/Build/BuildToolsView.swift
+--- a/ios-app/HyperCore/Build/BuildToolsView.swift
++++ b/ios-app/HyperCore/Build/BuildToolsView.swift
+@@ -295,6 +295,22 @@
+                 .buttonStyle(.plain)
+                 .disabled(testing)
+ 
++                Button {
++                    testing = true
++                    bridgeReport = nil
++                    let documents = Engine.documents
++                    Task.detached {
++                        let report = NX18PointDiagnostic.run(in: documents)
++                        await MainActor.run {
++                            bridgeReport = report
++                            testing = false
++                        }
++                    }
++                } label: {
++                    Text(verbatim: "NX18 Point Diagnostic")
++                }
++                .disabled(testing || chain.running || playing)
++
+                 if let bridgeReport {
+                     LogPane(title: "Résultat du test", source: .text(bridgeReport), maxLines: 40)
+                 }
+diff --git a/ios-app/HyperCore/Build/NX18PointDiagnostic.swift b/ios-app/HyperCore/Build/NX18PointDiagnostic.swift
+new file mode 100644
+--- /dev/null
++++ b/ios-app/HyperCore/Build/NX18PointDiagnostic.swift
+@@ -0,0 +1,127 @@
++import Dispatch
++import Foundation
++import Metal
++
++enum NX18PointDiagnostic {
++    private struct Failure: LocalizedError {
++        let errorDescription: String?
++        init(_ message: String) { errorDescription = message }
++    }
++
++    static func run(in documents: URL) -> String {
++        let files = FileManager.default
++        let parent = documents.appendingPathComponent("NX18 Point Diagnostic", isDirectory: true)
++        let id = UUID().uuidString
++        let staging = parent.appendingPathComponent("." + id, isDirectory: true)
++        let completed = parent.appendingPathComponent(id, isDirectory: true)
++        let failed = parent.appendingPathComponent(id + "-failed.txt")
++        let clock = ContinuousClock()
++        let start = clock.now
++        var report = ["NX18 point diagnostic", ProcessInfo.processInfo.operatingSystemVersionString]
++
++        do {
++            try files.createDirectory(at: staging, withIntermediateDirectories: true)
++            defer { try? files.removeItem(at: staging) }
++            try phase(0, at: staging)
++            let bridge = ShaderBridge.shared
++            let translation = bridge.translate(arguments: [
++                "dmsh_xlate", staging.appendingPathComponent("jobs.json").path, staging.path,
++            ])
++            report.append("Bridge: \(bridge.version ?? "unknown")")
++            report.append("Translation return code: \(translation.rc)")
++            report.append(translation.stdout)
++            report.append(translation.stderr)
++            guard translation.rc == 0 else { throw Failure("Bridge translation failed") }
++            try phase(1, at: staging)
++            report.append("Extraction, translation and AIR: \(start.duration(to: clock.now))")
++            guard let device = MTLCreateSystemDefaultDevice() else { throw Failure("Metal device unavailable") }
++            report.append("Metal device: \(device.name)")
++            let vertex = try load("acb631ada375d9d3", in: staging, on: device)
++            let fragment = try load("34599b523de8a9e0", in: staging, on: device)
++            for name in ["main0", "main0_z"] {
++                let pixel = try draw(name, vertex: vertex, fragment: fragment, device: device)
++                report.append("\(name) pixel RGBA: \(pixel)")
++                let expected: [UInt8] = name == "main0" ? [255, 0, 255, 255] : [0, 0, 0, 255]
++                guard pixel == expected else { throw Failure("\(name) pixel mismatch. Expected \(expected)") }
++            }
++            report.append("Standalone Metal readback passed. Stock NX18 and the Apple Metal reference remain pending.")
++            try report.joined(separator: "\n").write(to: staging.appendingPathComponent("report.txt"), atomically: true, encoding: .utf8)
++            try files.moveItem(at: staging, to: completed)
++            return report.joined(separator: "\n") + "\nFiles › On My iPad › iBuilderNX › NX18 Point Diagnostic › \(id)"
++        } catch {
++            report.append("Failed: \(error.localizedDescription)")
++            let result = report.joined(separator: "\n")
++            do {
++                try result.write(to: failed, atomically: true, encoding: .utf8)
++                return result + "\nFiles › On My iPad › iBuilderNX › NX18 Point Diagnostic › \(failed.lastPathComponent)"
++            } catch {
++                return result + "\nCould not save report: \(error.localizedDescription)"
++            }
++        }
++    }
++
++    private static func phase(_ number: Int32, at directory: URL) throws {
++        let rc = directory.path.withCString { ibuilder_nx18_point_diagnostic($0, number) }
++        guard rc == 0 else {
++            var message = [CChar](repeating: 0, count: 1024)
++            let details = message.withUnsafeMutableBufferPointer { buffer in
++                guard let base = buffer.baseAddress else { return "" }
++                _ = ibuilder_last_error(base, Int32(buffer.count))
++                return String(cString: base)
++            }
++            throw Failure(details.isEmpty ? "Diagnostic phase \(number) failed (\(rc))" : details)
++        }
++    }
++
++    private static func load(_ key: String, in directory: URL, on device: MTLDevice) throws -> MTLLibrary {
++        let bytes = try Data(contentsOf: directory.appendingPathComponent(key + ".metallib"))
++        return try device.makeLibrary(data: bytes.withUnsafeBytes { DispatchData(bytes: $0) })
++    }
++
++    private static func draw(
++        _ entry: String, vertex: MTLLibrary, fragment: MTLLibrary, device: MTLDevice
++    ) throws -> [UInt8] {
++        guard let vs = vertex.makeFunction(name: entry), let fs = fragment.makeFunction(name: "main0") else {
++            throw Failure("Missing Metal entry point for \(entry)")
++        }
++        let pipeline = MTLRenderPipelineDescriptor()
++        pipeline.vertexFunction = vs
++        pipeline.fragmentFunction = fs
++        pipeline.colorAttachments[0].pixelFormat = .rgba8Unorm
++        pipeline.inputPrimitiveTopology = .point
++        let state = try device.makeRenderPipelineState(descriptor: pipeline)
++        let color = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false)
++        color.storageMode = .private
++        color.usage = .renderTarget
++        guard let texture = device.makeTexture(descriptor: color),
++              let readback = device.makeBuffer(length: 256, options: .storageModeShared),
++              let command = device.makeCommandQueue()?.makeCommandBuffer() else {
++            throw Failure("Could not allocate the Metal readback resources")
++        }
++        let pass = MTLRenderPassDescriptor()
++        pass.colorAttachments[0].texture = texture
++        pass.colorAttachments[0].loadAction = .clear
++        pass.colorAttachments[0].storeAction = .store
++        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
++        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else {
++            throw Failure("Could not create the render encoder")
++        }
++        encoder.setRenderPipelineState(state)
++        encoder.setDepthClipMode(.clip)
++        encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: 1)
++        encoder.endEncoding()
++        guard let blit = command.makeBlitCommandEncoder() else {
++            throw Failure("Could not create the blit encoder")
++        }
++        blit.copy(from: texture, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 8, y: 8, z: 0),
++                  sourceSize: MTLSize(width: 1, height: 1, depth: 1), to: readback, destinationOffset: 0,
++                  destinationBytesPerRow: 256, destinationBytesPerImage: 256)
++        blit.endEncoding()
++        command.commit()
++        command.waitUntilCompleted()
++        guard command.status == .completed else {
++            throw Failure(command.error?.localizedDescription ?? "Metal command did not complete")
++        }
++        return Array(UnsafeRawBufferPointer(start: readback.contents(), count: 4))
++    }
++}

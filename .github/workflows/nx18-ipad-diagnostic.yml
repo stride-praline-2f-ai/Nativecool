@@ -1,0 +1,99 @@
+name: Build NX18 iPad Diagnostic IPA
+
+on:
+  push:
+    branches:
+      - nx18-ipad-diagnostic
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nx18-ipad-diagnostic-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify the diagnostic IPA
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      RUST_TOOLCHAIN: "1.100.0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out diagnostic sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out iBuilderNX 0.2.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Absenti/iBuilder
+          ref: d7fd8bf677a78ba4e808c6ed28a470ce6d756c85
+          path: ibuilder
+          persist-credentials: false
+
+      - name: Verify and apply the diagnostic changes
+        run: |
+          set -euo pipefail
+          echo 'd0cb97921c19dcce17fe3aaabef3202d5d387135f935484ade85fd9ca4eb67df  maxwell-point.bnsh' | shasum -a 256 -c
+          git -C ibuilder apply --check "$GITHUB_WORKSPACE/diagnostic.patch"
+          git -C ibuilder apply "$GITHUB_WORKSPACE/diagnostic.patch"
+          cp maxwell-point.bnsh ibuilder/crates/ibuilder-cli/src/maxwell-point.bnsh
+
+      - name: Set up Xcode and Rust
+        run: |
+          set -euo pipefail
+          xcode="$(find /Applications -maxdepth 1 -name 'Xcode_*.app' | grep -vi beta | sort -V | tail -1)"
+          if [[ -n "$xcode" ]]; then sudo xcode-select -s "$xcode/Contents/Developer"; fi
+          xcodebuild -version
+          brew install xcodegen ldid
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-ios --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Fetch pinned public dependencies
+        working-directory: ibuilder
+        run: |
+          set -euo pipefail
+          scripts/fetch-deps.sh device --app-only
+          scripts/fetch-engine-inputs.sh
+          echo "IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine" >> "$GITHUB_ENV"
+
+      - name: Package the iPad IPA
+        working-directory: ibuilder
+        run: scripts/package-ipa.sh device
+
+      - name: Verify the package and write its checksum
+        working-directory: ibuilder
+        run: |
+          set -euo pipefail
+          ipa="$(find dist -maxdepth 1 -name 'iBuilderNX-[0-9]*.ipa' | sort | tail -1)"
+          if [[ -z "$ipa" ]]; then echo 'No IPA found in dist' >&2; exit 1; fi
+          scripts/verify-ipa.sh "$ipa" device
+          app_dir="$(mktemp -d)"
+          unzip -q "$ipa" -d "$app_dir"
+          scripts/check-no-spawn.sh "$app_dir"/Payload/*.app
+          mkdir "$RUNNER_TEMP/nx18-output"
+          cp "$ipa" "$RUNNER_TEMP/nx18-output/iBuilderNX-NX18-Diagnostic.ipa"
+          cd "$RUNNER_TEMP/nx18-output"
+          shasum -a 256 iBuilderNX-NX18-Diagnostic.ipa > iBuilderNX-NX18-Diagnostic.ipa.sha256
+
+      - name: Upload the diagnostic IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iBuilderNX-NX18-Diagnostic-IPA
+          path: ${{ runner.temp }}/nx18-output/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Retain build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: iBuilderNX-NX18-Diagnostic-Build-Logs
+          path: |
+            ibuilder/build/*.log
+          if-no-files-found: ignore
+          retention-days: 7

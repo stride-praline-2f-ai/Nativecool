@@ -1,0 +1,100 @@
+name: Build the combined NX18 test suite for iPad
+
+on:
+  push:
+    branches:
+      - nx18-ipad-test-suite
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 55
+    env:
+      RUST_TOOLCHAIN: '1.100.0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Absenti/iBuilder
+          ref: d7fd8bf677a78ba4e808c6ed28a470ce6d756c85
+          path: ibuilder
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: kencalx/NX18
+          ref: 672d855e36cf182402a01ad20d00730eec1712a0
+          path: pinned-nx18
+          persist-credentials: false
+      - name: Verify fixture and pinned translator bytes
+        run: |
+          set -euo pipefail
+          echo 'd0cb97921c19dcce17fe3aaabef3202d5d387135f935484ade85fd9ca4eb67df  maxwell-point.bnsh' | shasum -a 256 -c
+          echo 'dff4ed79d578e57f5e76c717f7eaee330ccc5313a2858bf580b19b2932c29b5d  ampere-fragment.bnsh' | shasum -a 256 -c
+          (cd reference && shasum -a 256 -c SHA256SUMS)
+          python3 test_point_fixture.py --nx18 pinned-nx18
+      - name: Prepare the combined test app
+        run: |
+          set -euo pipefail
+          git -C ibuilder apply --check "$GITHUB_WORKSPACE/diagnostic.patch"
+          git -C ibuilder apply "$GITHUB_WORKSPACE/diagnostic.patch"
+          python3 prepare_suite.py ibuilder
+      - name: Compile the isolated stock NVN runtime framework
+        run: |
+          set -euo pipefail
+          bash runtime/build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$GITHUB_WORKSPACE/ibuilder/ios-app/Frameworks" framework 2>&1 | tee "$RUNNER_TEMP/nx18-framework.log"
+      - name: Set up Rust and fetch pinned iBuilderNX dependencies
+        working-directory: ibuilder
+        run: |
+          set -euo pipefail
+          brew install xcodegen ldid
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-ios --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          scripts/fetch-deps.sh device --app-only
+          scripts/fetch-engine-inputs.sh
+          echo "IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine" >> "$GITHUB_ENV"
+      - name: Build and package the iPad IPA
+        working-directory: ibuilder
+        run: scripts/package-ipa.sh device
+      - name: Verify the IPA and embedded runtime
+        working-directory: ibuilder
+        run: |
+          set -euo pipefail
+          ipa="$(find dist -maxdepth 1 -name 'iBuilderNX-[0-9]*.ipa' | sort | tail -1)"
+          test -f "$ipa"
+          scripts/verify-ipa.sh "$ipa" device
+          app_dir="$(mktemp -d)"
+          unzip -q "$ipa" -d "$app_dir"
+          app="$(find "$app_dir/Payload" -maxdepth 1 -name '*.app' -print -quit)"
+          scripts/check-no-spawn.sh "$app"
+          framework="$app/Frameworks/NX18PointRuntime.framework/NX18PointRuntime"
+          test -f "$framework"
+          xcrun nm -gU "$framework" > "$app_dir/runtime-symbols"
+          grep -qE ' _nx18_run_point_runtime$' "$app_dir/runtime-symbols"
+          xcrun otool -L "$app/HyperCore" > "$app_dir/app-dylibs"
+          if grep -F NX18PointRuntime "$app_dir/app-dylibs"; then exit 1; fi
+          (cd "$app/NX18Reference" && shasum -a 256 -c SHA256SUMS)
+          mkdir "$RUNNER_TEMP/nx18-output"
+          cp "$ipa" "$RUNNER_TEMP/nx18-output/iBuilderNX-NX18-Test-Suite.ipa"
+          cd "$RUNNER_TEMP/nx18-output"
+          shasum -a 256 iBuilderNX-NX18-Test-Suite.ipa > iBuilderNX-NX18-Test-Suite.ipa.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: iBuilderNX-NX18-Test-Suite
+          path: ${{ runner.temp }}/nx18-output/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: failure()
+        with:
+          name: NX18-Test-Suite-Build-Logs
+          path: |
+            ${{ runner.temp }}/nx18-framework.log
+            ibuilder/build/*.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,12 @@
+{
+  "key": "acb631ada375d9d3",
+  "stage": "vs",
+  "notes": [],
+  "cbufs": [],
+  "sbufs": [],
+  "textures": [],
+  "images": [],
+  "geometry_stride": 0,
+  "uses_frag_coord": false,
+  "frag_out_map": 0
+}

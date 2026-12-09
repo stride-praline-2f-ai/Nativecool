@@ -172,6 +172,104 @@ diff --git a/crates/ibuilder-shaderbuild/src/lib.rs b/crates/ibuilder-shaderbuil
  pub mod finish;
  pub mod game;
  pub mod jobs;
+diff --git a/ios-app/HyperCore/App/RootView.swift b/ios-app/HyperCore/App/RootView.swift
+--- a/ios-app/HyperCore/App/RootView.swift
++++ b/ios-app/HyperCore/App/RootView.swift
+@@ -276,45 +276,7 @@
+                 checkNasSaves()
+             }
+         }
+-        .task {
+-            // the sources the user added are listed again at launch (the cached list shows at once)
+-            if !sources.sources.isEmpty { lastRefreshAll = Date(); sources.refreshAll() }
+-            // the saves: a session ends by quitting the app, so « after the game » is the next launch: a snapshot of every save that changed,
+-            // the legacy full copies deduplicated, the retention applied (System/Storage.swift, `Saves.launchMaintenance`)
+-            if !ExportedGame.isPlayer {
+-                Task {
+-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+-                    guard !chain.running, shelf.playing == nil else { return }
+-                    Saves.launchMaintenance(titleIDs: Saves.knownTitleIDs()) { chain.running || shelf.playing != nil }
+-                }
+-            }
+-            // a while after launch, once the Library is read and nothing is building: the upstream tables' daily pass
+-            Task {
+-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+-                autoRefreshUpstreamTables()
+-                AutoSaveSync.syncPendingSavesIfEnabled(library: library, chain: chain)
+-                checkNasSaves()
+-            }
+-            // `-simulateShortcut library|build|settings|refresh`: sends the event the keyboard shortcut would (the simulator cannot press ⌘)
+-            let args = ProcessInfo.processInfo.arguments
+-            if let i = args.firstIndex(of: "-simulateShortcut"), i + 1 < args.count {
+-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+-                switch args[i + 1] {
+-                case "library": AppActions.events.send(.tab(.library))
+-                case "build": AppActions.events.send(.tab(.build))
+-                case "settings": AppActions.events.send(.tab(.settings))
+-                case "refresh": AppActions.events.send(.refreshSources)
+-                default: break
+-                }
+-            }
+-            // `-debugPlayer`: opens the game screen on a made-up game (no build, no boot), to look at the pad, the boot overlay and the external display
+-            if GameScreenController.debugPlayer, shelf.playing == nil {
+-                shelf.playing = GameEntry(id: "0100DEB000000000", name: "Jeu de démonstration", icon: nil, built: true, flags: 0)
+-            }
+-            // « Appliquer et quitter » (Overlay C): wait until the initial library scan completes
+-            // so `library.games` is populated before consuming the single-use relaunch marker.
+-            await consumePendingRelaunchIfReady()
+-        }
++        .task { await runLaunchTasks() }
+         .onChange(of: library.hasLoaded) { _, loaded in
+             if loaded {
+                 Task { await consumePendingRelaunchIfReady() }
+@@ -325,6 +287,47 @@
+         .environmentObject(sources)
+         .environmentObject(queue)
+         .environmentObject(shelf)
++    }
++
++    @MainActor
++    private func runLaunchTasks() async {
++        // the sources the user added are listed again at launch (the cached list shows at once)
++        if !sources.sources.isEmpty { lastRefreshAll = Date(); sources.refreshAll() }
++        // the saves: a session ends by quitting the app, so « after the game » is the next launch: a snapshot of every save that changed,
++        // the legacy full copies deduplicated, the retention applied (System/Storage.swift, `Saves.launchMaintenance`)
++        if !ExportedGame.isPlayer {
++            Task {
++                try? await Task.sleep(nanoseconds: 3_000_000_000)
++                guard !chain.running, shelf.playing == nil else { return }
++                Saves.launchMaintenance(titleIDs: Saves.knownTitleIDs()) { chain.running || shelf.playing != nil }
++            }
++        }
++        // a while after launch, once the Library is read and nothing is building: the upstream tables' daily pass
++        Task {
++            try? await Task.sleep(nanoseconds: 30_000_000_000)
++            autoRefreshUpstreamTables()
++            AutoSaveSync.syncPendingSavesIfEnabled(library: library, chain: chain)
++            checkNasSaves()
++        }
++        // `-simulateShortcut library|build|settings|refresh`: sends the event the keyboard shortcut would (the simulator cannot press ⌘)
++        let args = ProcessInfo.processInfo.arguments
++        if let i = args.firstIndex(of: "-simulateShortcut"), i + 1 < args.count {
++            try? await Task.sleep(nanoseconds: 1_500_000_000)
++            switch args[i + 1] {
++            case "library": AppActions.events.send(.tab(.library))
++            case "build": AppActions.events.send(.tab(.build))
++            case "settings": AppActions.events.send(.tab(.settings))
++            case "refresh": AppActions.events.send(.refreshSources)
++            default: break
++            }
++        }
++        // `-debugPlayer`: opens the game screen on a made-up game (no build, no boot), to look at the pad, the boot overlay and the external display
++        if GameScreenController.debugPlayer, shelf.playing == nil {
++            shelf.playing = GameEntry(id: "0100DEB000000000", name: "Jeu de démonstration", icon: nil, built: true, flags: 0)
++        }
++        // « Appliquer et quitter » (Overlay C): wait until the initial library scan completes
++        // so `library.games` is populated before consuming the single-use relaunch marker.
++        await consumePendingRelaunchIfReady()
+     }
+ 
+     /// Consumes `gameapp.relaunch-once` at most once per app open, only after `library.games` has loaded.
 diff --git a/ios-app/HyperCore/Build/BuildToolsView.swift b/ios-app/HyperCore/Build/BuildToolsView.swift
 --- a/ios-app/HyperCore/Build/BuildToolsView.swift
 +++ b/ios-app/HyperCore/Build/BuildToolsView.swift
@@ -330,3 +428,173 @@ new file mode 100644
 +        return Array(UnsafeRawBufferPointer(start: readback.contents(), count: 4))
 +    }
 +}
+diff --git a/ios-app/HyperCore/Library/GameSheet.swift b/ios-app/HyperCore/Library/GameSheet.swift
+--- a/ios-app/HyperCore/Library/GameSheet.swift
++++ b/ios-app/HyperCore/Library/GameSheet.swift
+@@ -83,6 +83,10 @@
+ 
+     var body: some View {
+         let palette = CoverPalette.forItem(name: item.name, iconData: item.icon)
++        saveDialogs(on: sheetContent(palette: palette), palette: palette)
++    }
++
++    private func sheetContent(palette: CoverPalette) -> some View {
+         ZStack(alignment: .bottom) {
+             ScrollView {
+                 VStack(spacing: 0) {
+@@ -198,7 +202,11 @@
+         .onAppear { refreshGuideLine() }
+         .onChange(of: [sources.files.count, sources.downloads.count, sources.queuedCompanions.count], initial: true) { _, _ in refreshNasOffer() }
+         .onChange(of: item.id) { _, _ in refreshNasOffer() }
+-        .alert("Restaurer cette sauvegarde ?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), presenting: restoring) { snap in
++    }
++
++    private func saveDialogs<Content: View>(on content: Content, palette: CoverPalette) -> some View {
++        content
++        .alert("Restaurer cette sauvegarde ?", isPresented: Binding<Bool>(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), presenting: restoring) { snap in
+             Button("Restaurer") {
+                 // a build or a game reads that save folder: never swapped under it (same guard as the NAS restore and the timeline)
+                 guard !chain.running else {
+@@ -208,7 +216,7 @@
+             }
+             Button("Annuler", role: .cancel) {}
+         } message: { _ in Text("Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »).") }
+-        .alert("Remplacer la sauvegarde de cet appareil ?", isPresented: Binding(get: { confirmNasSave != nil }, set: { if !$0 { confirmNasSave = nil } }), presenting: confirmNasSave) { found in
++        .alert("Remplacer la sauvegarde de cet appareil ?", isPresented: Binding<Bool>(get: { confirmNasSave != nil }, set: { if !$0 { confirmNasSave = nil } }), presenting: confirmNasSave) { found in
+             Button("Remplacer") { restoreRemoteBackup(found.zip, pinFirst: true) }
+             Button("Annuler", role: .cancel) {}
+         } message: { found in
+diff --git a/ios-app/HyperCore/Library/SaveTimeline.swift b/ios-app/HyperCore/Library/SaveTimeline.swift
+--- a/ios-app/HyperCore/Library/SaveTimeline.swift
++++ b/ios-app/HyperCore/Library/SaveTimeline.swift
+@@ -75,45 +75,7 @@
+ 
+     var body: some View {
+         NavigationStack {
+-            ScrollView {
+-                VStack(alignment: .leading, spacing: 14) {
+-                    summary
+-                    profilesCard
+-                    if chain.running {
+-                        Label("Un build est en cours : la restauration attendra qu'il soit fini.", systemImage: "hourglass")
+-                            .font(Theme.body(13)).foregroundStyle(Theme.warn)
+-                    }
+-                    if let feedback {
+-                        Label(feedback.text, systemImage: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+-                            .font(Theme.body(13)).foregroundStyle(feedback.ok ? Theme.ok : Theme.error)
+-                            .fixedSize(horizontal: false, vertical: true)
+-                            .accessibilityIdentifier("save-timeline-feedback")
+-                    }
+-                    if comparing {
+-                        Text(picked.isEmpty ? String(localized: "Touche deux copies à comparer.") : String(localized: "Encore une copie à choisir."))
+-                            .font(Theme.body(13, .semibold)).foregroundStyle(accent)
+-                    }
+-                    if loading {
+-                        HStack(spacing: 10) {
+-                            ProgressView()
+-                            Text("Préparation de la frise…").font(Theme.body(14)).foregroundStyle(Theme.muted)
+-                        }
+-                    } else if snaps.isEmpty {
+-                        Text("Aucune copie pour l'instant. Une copie se fait toute seule avant chaque partie, et au lancement suivant si la sauvegarde a changé.")
+-                            .font(Theme.body(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+-                    } else {
+-                        VStack(spacing: 0) {
+-                            ForEach(Array(snaps.enumerated()), id: \.element.id) { i, s in
+-                                row(s, delta: i < deltas.count ? deltas[i] : nil, first: i == 0, last: i == snaps.count - 1, oldest: i == snaps.count - 1)
+-                            }
+-                        }
+-                        .accessibilityIdentifier("save-timeline-list")
+-                    }
+-                }
+-                .padding(Theme.inset)
+-            }
+-            .scrollIndicators(.hidden)
+-            .background(Theme.sheet.ignoresSafeArea())
++            timeline
+             .navigationTitle("Frise des sauvegardes")
+             .navigationBarTitleDisplayMode(.inline)
+             .toolbar {
+@@ -129,14 +91,14 @@
+                     .accessibilityIdentifier("save-timeline-compare")
+                 }
+             }
+-            .alert("Restaurer cette copie ?", isPresented: Binding(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } }),
++            .alert("Restaurer cette copie ?", isPresented: Binding<Bool>(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } }),
+                    presenting: restoreCandidate) { snap in
+                 Button("Restaurer") { restore(snap) }
+                 Button("Annuler", role: .cancel) {}
+             } message: { snap in
+                 Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) remplacera la sauvegarde actuelle. L'état actuel est d'abord conservé (« avant-restauration ») : la restauration peut elle-même être annulée.")
+             }
+-            .alert("Supprimer cette copie ?", isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }),
++            .alert("Supprimer cette copie ?", isPresented: Binding<Bool>(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }),
+                    presenting: deleteCandidate) { snap in
+                 Button("Supprimer", role: .destructive) { delete(snap) }
+                 Button("Annuler", role: .cancel) {}
+@@ -150,7 +112,7 @@
+             } message: {
+                 Text("La sauvegarde actuelle devient ce profil. Elle n'est pas modifiée.")
+             }
+-            .alert("Charger ce profil ?", isPresented: Binding(get: { switchCandidate != nil }, set: { if !$0 { switchCandidate = nil } }),
++            .alert("Charger ce profil ?", isPresented: Binding<Bool>(get: { switchCandidate != nil }, set: { if !$0 { switchCandidate = nil } }),
+                    presenting: switchCandidate) { p in
+                 Button("Charger") { switchTo(p) }
+                 Button("Annuler", role: .cancel) {}
+@@ -171,7 +133,7 @@
+                     Text("La sauvegarde actuelle est d'abord conservée dans la frise. Le jeu repart ensuite de zéro.")
+                 }
+             }
+-            .alert("Renommer la copie", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { snap in
++            .alert("Renommer la copie", isPresented: Binding<Bool>(get: { renaming != nil }, set: { if !$0 { renaming = nil } }), presenting: renaming) { snap in
+                 TextField("Nom", text: $renameText)
+                 Button("Renommer") { rename(snap) }
+                 Button("Annuler", role: .cancel) {}
+@@ -187,6 +149,48 @@
+     }
+ 
+     // MARK: Parts
++
++    private var timeline: some View {
++        ScrollView {
++            VStack(alignment: .leading, spacing: 14) {
++                summary
++                profilesCard
++                if chain.running {
++                    Label("Un build est en cours : la restauration attendra qu'il soit fini.", systemImage: "hourglass")
++                        .font(Theme.body(13)).foregroundStyle(Theme.warn)
++                }
++                if let feedback {
++                    Label(feedback.text, systemImage: feedback.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
++                        .font(Theme.body(13)).foregroundStyle(feedback.ok ? Theme.ok : Theme.error)
++                        .fixedSize(horizontal: false, vertical: true)
++                        .accessibilityIdentifier("save-timeline-feedback")
++                }
++                if comparing {
++                    Text(picked.isEmpty ? String(localized: "Touche deux copies à comparer.") : String(localized: "Encore une copie à choisir."))
++                        .font(Theme.body(13, .semibold)).foregroundStyle(accent)
++                }
++                if loading {
++                    HStack(spacing: 10) {
++                        ProgressView()
++                        Text("Préparation de la frise…").font(Theme.body(14)).foregroundStyle(Theme.muted)
++                    }
++                } else if snaps.isEmpty {
++                    Text("Aucune copie pour l'instant. Une copie se fait toute seule avant chaque partie, et au lancement suivant si la sauvegarde a changé.")
++                        .font(Theme.body(13)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
++                } else {
++                    VStack(spacing: 0) {
++                        ForEach(Array(snaps.enumerated()), id: \.element.id) { i, s in
++                            row(s, delta: i < deltas.count ? deltas[i] : nil, first: i == 0, last: i == snaps.count - 1, oldest: i == snaps.count - 1)
++                        }
++                    }
++                    .accessibilityIdentifier("save-timeline-list")
++                }
++            }
++            .padding(Theme.inset)
++        }
++        .scrollIndicators(.hidden)
++        .background(Theme.sheet.ignoresSafeArea())
++    }
+ 
+     private var summary: some View {
+         VStack(alignment: .leading, spacing: 10) {

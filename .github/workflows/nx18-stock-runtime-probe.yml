@@ -3,14 +3,14 @@ name: Build NX18 iPad point runtime probe
 on:
   push:
     branches:
-      - nx18-stock-runtime-probe
+      - nx18-stock-runtime-probe-hosted
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -22,6 +22,18 @@ jobs:
           ref: 672d855e36cf182402a01ad20d00730eec1712a0
           path: pinned-nx18
           persist-credentials: false
+      - name: Select an installed iOS 27 SDK
+        run: |
+          set -euo pipefail
+          for app in /Applications/Xcode*.app; do
+            developer="$app/Contents/Developer"
+            sdk="$(DEVELOPER_DIR="$developer" xcrun -sdk iphoneos --show-sdk-version 2>/dev/null || true)"
+            case "$sdk" in
+              27.[1-9]*|2[8-9].*|3[0-9].*) echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"; exit 0 ;;
+            esac
+          done
+          echo 'No compatible iPhoneOS 27.1 or newer SDK is installed.' >&2
+          exit 1
       - name: Build the ARM64 iPad test shell
         run: bash build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$RUNNER_TEMP/nx18-output"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

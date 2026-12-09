@@ -1,0 +1,50 @@
+name: Verify NX18 Apple-only host shader checks
+on:
+  push:
+    branches: [nx18-ipad-macos-host-verification]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: xcode-27
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: kencalx/NX18
+          ref: 672d855e36cf182402a01ad20d00730eec1712a0
+          persist-credentials: false
+      - name: Verify Apple-only package and cache paths
+        run: |
+          set -euo pipefail
+          if ! xcrun -sdk iphoneos metal --version; then xcodebuild -downloadComponent MetalToolchain; fi
+          python3 -m unittest -v \
+            dm/tools/tests/test_romfs_image.py \
+            dm.tools.tests.test_shader_cache.Writers.test_forked_workers_with_apples_sqlite \
+            dm.tools.tests.test_pso_offline_depth.HostLibrary
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        if: ${{ !cancelled() }}
+        with:
+          dotnet-version: '10.0.405'
+      - name: Attempt hardware-dependent compute and mesh cases on the Apple host
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          tools=dm/gfx/tools
+          fingerprint="$(python3 "$tools/dmsh_chain.py" --xlate-source-sha)"
+          test "$fingerprint" = 985ed295d3e1867b
+          dotnet build "$tools/dmsh_xlate/dmsh_xlate.csproj" -c Release -p:PublishAot=false "-p:XlateSourceSha=$fingerprint" -o "$RUNNER_TEMP/translator" --verbosity minimal
+          printf '#!/bin/bash\nexec dotnet "%s/translator/dmsh_xlate.dll" "$@"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/translate"
+          chmod +x "$RUNNER_TEMP/translate"
+          test "$("$RUNNER_TEMP/translate" --source-sha)" = "$fingerprint"
+          export DMSH_TEST_XLATE="$RUNNER_TEMP/translate"
+          export DMSH_TEST_GPU=1
+          export DM_GAME=0100000000010000
+          cd dm/gfx/tests
+          python3 -m unittest -v \
+            test_dmsh_compute_loops.ComputeLoops.test_gpu_host_attribution_and_legitimate_budgets \
+            test_dmsh_compute_uniform_handles.ComputeUniformHandles.test_spilled_descriptor_fetch_on_gpu \
+            test_dmsh_compute_uniform_handles.ComputeUniformHandles.test_translated_fetch_on_gpu \
+            test_dmsh_meshstage.OnGpu \
+            test_dmsh_meshstage.PrimitiveIdOnTheGpu \
+            test_dmsh_meshstage.Stage.test_compiles

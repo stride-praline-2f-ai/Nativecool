@@ -19,9 +19,21 @@ static FILE *probe_no_subprocess(const char *command, const char *mode) {
 #include "../nvn/nvn_mtl.m"
 #undef popen
 #undef nvn_game_fps
+#ifdef NX18_PROBE_FRAMEWORK
+#include <mach-o/ldsyms.h>
+// The NVN section belongs to this framework when replay is embedded in iBuilder.
+static const struct mach_header_64 *probe_image_header(void) {
+    static const struct mach_header_64 empty = {.magic = MH_MAGIC_64};
+    Dl_info image;
+    return dladdr((const void *)&probe_image_header, &image) && image.dli_fbase
+        ? image.dli_fbase : &empty;
+}
+#define _mh_execute_header (*probe_image_header())
+#endif
 #define g_ft g_ft_hle
 #include "../nvn/hle_nvn.c"
 #undef g_ft
+#undef _mh_execute_header
 
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }

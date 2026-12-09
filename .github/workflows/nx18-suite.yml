@@ -30,6 +30,9 @@ jobs:
         run: |
           set -euo pipefail
           python3 test_point_fixture.py --nx18 pinned-nx18
+          python3 point_fixture.py --nx18 pinned-nx18 --output diagnostic-profile
+          export DM_GAME=010000000000F17E
+          export DM_GAMES_DIR="$PWD/diagnostic-profile/profiles"
           cd pinned-nx18
           python3 -m unittest -v \
             dm/tools/tests/test_shader_lib.py \

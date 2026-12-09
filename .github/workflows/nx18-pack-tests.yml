@@ -43,6 +43,18 @@ jobs:
           printf '#!/bin/bash\nexec dotnet "%s/translator/dmsh_xlate.dll" "$@"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/translate"
           chmod +x "$RUNNER_TEMP/translate"
           test "$("$RUNNER_TEMP/translate" --source-sha)" = "$fingerprint"
+      - name: Build the pinned SPIRV-Cross for the Linux test host
+        run: |
+          set -euo pipefail
+          tools=pinned-nx18/dm/gfx/tools/spirv_cross_bin
+          tag=vulkan-sdk-1.4.363.0
+          commit=f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7
+          git clone --depth 1 --branch "$tag" https://github.com/KhronosGroup/SPIRV-Cross.git "$RUNNER_TEMP/spirv-cross"
+          test "$(git -C "$RUNNER_TEMP/spirv-cross" rev-parse HEAD)" = "$commit"
+          git -C "$RUNNER_TEMP/spirv-cross" apply "$GITHUB_WORKSPACE/$tools/ordered-ne.patch"
+          cmake -S "$RUNNER_TEMP/spirv-cross" -B "$RUNNER_TEMP/cross-build" -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_SKIP_INSTALL=ON
+          cmake --build "$RUNNER_TEMP/cross-build" --target spirv-cross --parallel 3
+          cp "$RUNNER_TEMP/cross-build/spirv-cross" "$tools/spirv-cross"
       - name: Test Ampere, compute lowering and mesh translation
         run: |
           set -euo pipefail

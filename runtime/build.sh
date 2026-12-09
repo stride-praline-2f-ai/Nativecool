@@ -51,11 +51,11 @@ else
     binary="$bundle/NX18PointProbe"
     mkdir -p "$bundle"
     cp "$src/Info.plist" "$bundle/"
-    build_flags=(-framework UIKit)
+    build_flags=(-g -framework UIKit)
 fi
 plutil -lint "$bundle/Info.plist"
 xcrun -sdk iphoneos clang \
-    -arch arm64 -mcpu=apple-m3 -miphoneos-version-min=27.2 -O1 -g -fobjc-arc \
+    -arch arm64 -mcpu=apple-m3 -miphoneos-version-min=27.2 -O1 -fobjc-arc \
     -I../nvn/include -I"../../host/gen/$profile" -I../../host/gen/msl-iphoneos \
     "${build_flags[@]}" "${sources[@]}" -o "$binary" \
     -framework Foundation -framework Metal -framework MetalFX \

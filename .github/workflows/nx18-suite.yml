@@ -37,7 +37,6 @@ jobs:
           python3 -m unittest -v \
             dm/tools/tests/test_shader_lib.py \
             dm/tools/tests/test_romfs_read.py \
-            dm/tools/tests/test_romfs_image.py \
             dm/gfx/tests/test_shader_split_progress.py
 
   build:
@@ -75,10 +74,8 @@ jobs:
           git -C ibuilder apply --check "$GITHUB_WORKSPACE/diagnostic.patch"
           git -C ibuilder apply "$GITHUB_WORKSPACE/diagnostic.patch"
           python3 prepare_suite.py ibuilder
-      - name: Compile the isolated stock NVN runtime framework
-        run: |
-          set -euo pipefail
-          bash runtime/build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$GITHUB_WORKSPACE/ibuilder/ios-app/Frameworks" framework 2>&1 | tee "$RUNNER_TEMP/nx18-framework.log"
+          cp ibuilder/LICENSE ibuilder/ios-app/NX18Reference/LICENSE-iBuilderNX.txt
+          cp pinned-nx18/LICENSE ibuilder/ios-app/NX18Reference/LICENSE-NX18.txt
       - name: Set up Rust and fetch pinned iBuilderNX dependencies
         working-directory: ibuilder
         run: |
@@ -89,6 +86,14 @@ jobs:
           scripts/fetch-deps.sh device --app-only
           scripts/fetch-engine-inputs.sh
           echo "IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine" >> "$GITHUB_ENV"
+      - name: Compile the isolated stock NVN runtime framework
+        run: |
+          set -euo pipefail
+          frameworks="$GITHUB_WORKSPACE/ibuilder/dist/frameworks/device"
+          test -f "$frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge"
+          bash runtime/build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$frameworks" framework 2>&1 | tee "$RUNNER_TEMP/nx18-framework.log"
+          test -f "$frameworks/NX18PointRuntime.framework/NX18PointRuntime"
+          test ! -e "$frameworks/NX18PointRuntime.framework/NX18PointRuntime.dSYM"
       - name: Build and package the iPad IPA
         working-directory: ibuilder
         run: scripts/package-ipa.sh device

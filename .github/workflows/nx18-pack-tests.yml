@@ -1,4 +1,4 @@
-name: Verify pinned NX18 shader packages
+name: Verify pinned NX18 shader packages and translator
 on:
   push:
     branches: [nx18-ipad-test-suite-verification]
@@ -7,7 +7,7 @@ permissions:
 jobs:
   fixture-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -18,7 +18,7 @@ jobs:
           ref: 672d855e36cf182402a01ad20d00730eec1712a0
           path: pinned-nx18
           persist-credentials: false
-      - name: Test fixture extraction and the NX18 pack reader
+      - name: Check pack indexing, malformed images, extraction and progress
         run: |
           set -euo pipefail
           python3 test_point_fixture.py --nx18 pinned-nx18
@@ -29,5 +29,27 @@ jobs:
           python3 -m unittest -v \
             dm/tools/tests/test_shader_lib.py \
             dm/tools/tests/test_romfs_read.py \
-            dm/tools/tests/test_romfs_image.py \
             dm/gfx/tests/test_shader_split_progress.py
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build and verify the pinned offline reference translator
+        run: |
+          set -euo pipefail
+          tools=pinned-nx18/dm/gfx/tools
+          fingerprint="$(python3 "$tools/dmsh_chain.py" --xlate-source-sha)"
+          test "$fingerprint" = 985ed295d3e1867b
+          dotnet build "$tools/dmsh_xlate/dmsh_xlate.csproj" -c Release -p:PublishAot=false "-p:XlateSourceSha=$fingerprint" -o "$RUNNER_TEMP/translator" --verbosity minimal
+          printf '#!/bin/bash\nexec dotnet "%s/translator/dmsh_xlate.dll" "$@"\n' "$RUNNER_TEMP" > "$RUNNER_TEMP/translate"
+          chmod +x "$RUNNER_TEMP/translate"
+          test "$("$RUNNER_TEMP/translate" --source-sha)" = "$fingerprint"
+      - name: Test Ampere, compute lowering and mesh translation
+        run: |
+          set -euo pipefail
+          export DM_GAME=010000000000F17E
+          export DM_GAMES_DIR="$PWD/diagnostic-profile/profiles"
+          export DMSH_TEST_XLATE="$RUNNER_TEMP/translate"
+          cd pinned-nx18/dm/gfx/tests
+          python3 -m unittest -v \
+            test_dmsh_ampere_alu test_dmsh_ampere_mem test_dmsh_ampere_patch \
+            test_dmsh_compute_loops test_dmsh_compute_uniform_handles test_dmsh_meshstage

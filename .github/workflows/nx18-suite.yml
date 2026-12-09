@@ -76,24 +76,10 @@ jobs:
           python3 prepare_suite.py ibuilder
           cp ibuilder/LICENSE ibuilder/ios-app/NX18Reference/LICENSE-iBuilderNX.txt
           cp pinned-nx18/LICENSE ibuilder/ios-app/NX18Reference/LICENSE-NX18.txt
-      - name: Set up Rust and fetch pinned iBuilderNX dependencies
-        working-directory: ibuilder
+      - name: Set up Rust for the stock-image preflight
         run: |
-          set -euo pipefail
-          brew install xcodegen ldid
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-ios --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-          scripts/fetch-deps.sh device --app-only
-          scripts/fetch-engine-inputs.sh
-          echo "IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine" >> "$GITHUB_ENV"
-      - name: Compile the isolated stock NVN runtime framework
-        run: |
-          set -euo pipefail
-          frameworks="$GITHUB_WORKSPACE/ibuilder/dist/frameworks/device"
-          test -f "$frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge"
-          bash runtime/build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$frameworks" framework 2>&1 | tee "$RUNNER_TEMP/nx18-framework.log"
-          test -f "$frameworks/NX18PointRuntime.framework/NX18PointRuntime"
-          test ! -e "$frameworks/NX18PointRuntime.framework/NX18PointRuntime.dSYM"
       - name: Exercise pack generation and the pinned pack reader before packaging
         run: |
           set -euo pipefail
@@ -114,6 +100,22 @@ jobs:
           printf invalid >> "$invalid/acb631ada375d9d3.bin"
           if (cd ibuilder && cargo run --locked -p ibuilder-shaderbuild --features host-tools --example check_stock_pack -- "$invalid" "$tools/dmsh_xlate_bin/dmsh_xlate" "$tools/spirv_cross_bin/spirv-cross"); then exit 1; fi
           test ! -e "$invalid/b-d3bd483e954f.img"
+      - name: Fetch pinned iBuilderNX dependencies
+        working-directory: ibuilder
+        run: |
+          set -euo pipefail
+          brew install xcodegen ldid
+          scripts/fetch-deps.sh device --app-only
+          scripts/fetch-engine-inputs.sh
+          echo "IBUILDER_ENGINE_NEXT_DM=$PWD/target/engine-inputs/engine" >> "$GITHUB_ENV"
+      - name: Compile the isolated stock NVN runtime framework
+        run: |
+          set -euo pipefail
+          frameworks="$GITHUB_WORKSPACE/ibuilder/dist/frameworks/device"
+          test -f "$frameworks/RyujinxShaderBridge.framework/RyujinxShaderBridge"
+          bash runtime/build.sh "$GITHUB_WORKSPACE/pinned-nx18" "$frameworks" framework 2>&1 | tee "$RUNNER_TEMP/nx18-framework.log"
+          test -f "$frameworks/NX18PointRuntime.framework/NX18PointRuntime"
+          test ! -e "$frameworks/NX18PointRuntime.framework/NX18PointRuntime.dSYM"
       - name: Build and package the iPad IPA
         working-directory: ibuilder
         run: scripts/package-ipa.sh device

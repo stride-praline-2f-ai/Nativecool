@@ -16,7 +16,11 @@ const PS: &str = "34599b523de8a9e0";
 const BNSH_SHA: &str = "d0cb97921c19dcce17fe3aaabef3202d5d387135f935484ade85fd9ca4eb67df";
 
 fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -36,7 +40,7 @@ fn check_shader(dir: &Path, key: &str) -> Result<(), String> {
         .chain_update(ctl)
         .chain_update(code)
         .finalize();
-    if &format!("{hash:x}")[..16] != key {
+    if hex(&hash[..8]) != key {
         return Err(format!("{key}: NVN key disagrees with the fixture"));
     }
     let expected = match key {

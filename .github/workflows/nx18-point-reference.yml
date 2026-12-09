@@ -1,0 +1,50 @@
+name: Build NX18 point fixture SPIR-V reference
+
+on:
+  push:
+    branches:
+      - nx18-point-spirv-reference
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: kencalx/NX18
+          ref: 672d855e36cf182402a01ad20d00730eec1712a0
+          path: pinned-nx18
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Reproduce the original fixture and extract the shader pair
+        run: |
+          python3 -X utf8 test_point_fixture.py --nx18 pinned-nx18
+          python3 -X utf8 point_fixture.py --nx18 pinned-nx18 --output fixture-run
+      - name: Build the pinned NX18 translator and translate both stages
+        run: |
+          set -euo pipefail
+          tools=pinned-nx18/dm/gfx/tools
+          fingerprint="$(python3 "$tools/dmsh_chain.py" --xlate-source-sha)"
+          test "$fingerprint" = 985ed295d3e1867b
+          dotnet build "$tools/dmsh_xlate/dmsh_xlate.csproj" -c Release -p:PublishAot=false "-p:XlateSourceSha=$fingerprint" -o "$RUNNER_TEMP/translator" --verbosity minimal
+          translator="$RUNNER_TEMP/translator/dmsh_xlate.dll"
+          test "$(dotnet "$translator" --source-sha)" = "$fingerprint"
+          mkdir -p reference
+          dotnet "$translator" fixture-run/jobs.json reference
+          cd reference
+          sha256sum -- *.spv *.res.json > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: NX18-point-reference-spirv
+          path: reference/
+          if-no-files-found: error
+          retention-days: 7

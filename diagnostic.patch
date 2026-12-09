@@ -270,40 +270,60 @@ diff --git a/ios-app/HyperCore/App/RootView.swift b/ios-app/HyperCore/App/RootVi
      }
  
      /// Consumes `gameapp.relaunch-once` at most once per app open, only after `library.games` has loaded.
-diff --git a/ios-app/HyperCore/Build/BuildToolsView.swift b/ios-app/HyperCore/Build/BuildToolsView.swift
---- a/ios-app/HyperCore/Build/BuildToolsView.swift
-+++ b/ios-app/HyperCore/Build/BuildToolsView.swift
-@@ -295,6 +295,22 @@
-                 .buttonStyle(.plain)
-                 .disabled(testing)
+diff --git a/ios-app/HyperCore/Build/BuildView.swift b/ios-app/HyperCore/Build/BuildView.swift
+--- a/ios-app/HyperCore/Build/BuildView.swift
++++ b/ios-app/HyperCore/Build/BuildView.swift
+@@ -50,6 +50,7 @@
  
-+                Button {
-+                    testing = true
-+                    bridgeReport = nil
-+                    let documents = Engine.documents
-+                    Task.detached {
-+                        let report = NX18PointDiagnostic.run(in: documents)
-+                        await MainActor.run {
-+                            bridgeReport = report
-+                            testing = false
-+                        }
-+                    }
-+                } label: {
-+                    Text(verbatim: "NX18 Point Diagnostic")
-+                }
-+                .disabled(testing || chain.running || playing)
-+
-                 if let bridgeReport {
-                     LogPane(title: "Résultat du test", source: .text(bridgeReport), maxLines: 40)
+                 if activeTab == .builds {
+                     buildsContent(all: all, ready: ready, downloading: downloading, current: current)
++                    NX18PointDiagnosticCard()
+                 } else {
+                     transfersContent(downloading: downloading, cloudOnly: cloudOnly)
                  }
 diff --git a/ios-app/HyperCore/Build/NX18PointDiagnostic.swift b/ios-app/HyperCore/Build/NX18PointDiagnostic.swift
 new file mode 100644
 --- /dev/null
 +++ b/ios-app/HyperCore/Build/NX18PointDiagnostic.swift
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,162 @@
 +import Dispatch
 +import Foundation
 +import Metal
++import SwiftUI
++
++struct NX18PointDiagnosticCard: View {
++    @EnvironmentObject private var chain: ChainRunner
++    @State private var running = false
++    @State private var report: String?
++
++    var body: some View {
++        Theme.card(
++            VStack(alignment: .leading, spacing: 10) {
++                Button {
++                    running = true
++                    report = nil
++                    let documents = Engine.documents
++                    Task.detached {
++                        let result = NX18PointDiagnostic.run(in: documents)
++                        await MainActor.run {
++                            report = result
++                            running = false
++                        }
++                    }
++                } label: {
++                    HStack {
++                        if running { ProgressView() }
++                        Text(verbatim: "NX18 Point Diagnostic")
++                    }
++                }
++                .disabled(running || chain.running)
++                if let report {
++                    LogPane(title: Text(verbatim: "NX18 Point Diagnostic"), source: .text(report), maxLines: 40)
++                }
++            }
++        )
++    }
++}
 +
 +enum NX18PointDiagnostic {
 +    private struct Failure: LocalizedError {

@@ -3,7 +3,7 @@ name: Build NX18 iPad Diagnostic IPA
 on:
   push:
     branches:
-      - nx18-ipad-diagnostic
+      - nx18-ipad-diagnostic-intel
   workflow_dispatch:
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build:
     name: Build and verify the diagnostic IPA
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 90
     env:
       RUST_TOOLCHAIN: "1.100.0"
